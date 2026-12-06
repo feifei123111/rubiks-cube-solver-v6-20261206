@@ -1,10 +1,13 @@
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-// Rubik's Cube optimal-leaning solver (make.fun rubiks-cube-solver-01-run-20261206).
-// Symmetry-compressed FlipSlice x Twist pattern database (Kociemba D4h classes,
-// 64,430 classes x 2,187 twists, exact to depth 10, capped beyond) + exact IDA*
-// with node-count budgets (probe-ordered) + two-phase fallback. Deterministic:
-// budgets are node counts, never the wall clock. Flat typed arrays only.
+// Rubik's Cube solver v7 (make.fun rubiks-cube-solver-01-run-20261206).
+// The symmetry-compressed FlipSlice x Twist pattern database (Kociemba D4h
+// classes, 64,430 classes x 2,187 twists, exact to depth 10, capped beyond)
+// is the EXACT phase-1 (to-G1) distance table: v7 plugs it into a 6-axis
+// (3 rotations x cube/inverse) continuously-tightening two-phase Kociemba,
+// followed by a cheap exact probe and a budget-capped exact IDA* pass.
+// Deterministic: budgets are node counts, never the wall clock. Flat typed
+// arrays only.
 // Cube core for the v6 optimal solver: cubie model (kit-exact multiply semantics),
 // coordinates (twist / flip / slice), D4h symmetry machinery for the FlipSlice class
 // reduction, and the symmetry-class tables. Dev version — tested by test.mjs.
@@ -524,6 +527,14 @@ const GOAL_SS = 494 * 24;
 const OPP = [3, 4, 5, 0, 1, 2];
 const G1_MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // U,U2,U',D,D2,D',R2,L2,F2,B2
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040];
+const INV_POW = [2, 1, 0];
+function invertSeq(ms) { const out = []; for (let i = ms.length - 1; i >= 0; i--) { const m = ms[i]; out.push(m - (m % 3) + INV_POW[m % 3]); } return out; }
+function epIndex(ep) {
+  let idx = 0;
+  for (let i = 0; i < 12; i++) { let c = 0; for (let j = i + 1; j < 12; j++) if (ep[j] < ep[i]) c++; idx = idx * (12 - i) + c; }
+  return idx;
+}
+function cubeKey(c) { return cpIndex(c.cp) * 479001600 + epIndex(c.ep); }
 
 function buildTables(log = () => {}) {
   const coord = K.buildCoordMoveTables();
@@ -744,13 +755,13 @@ class Engine {
   // h = max(pdbCp, pdbUd). Cube must be in G1.
   // Phase 2 with an explicit total bound cap: returns a phase-2 solution of
   // length <= maxBound, or null.
-  solvePhase2Bound(cube, maxBound, capPerBound = 3_000_000) {
+  solvePhase2Bound(cube, maxBound, capPerBound = 3_000_000, budget = null) {
     const { cpT, udT, spT, pdbCp, pdbUd } = this.p2;
     const hOf = (cp, ud, sp) => Math.max(pdbCp[cp * 24 + sp], pdbUd[ud * 24 + sp]);
     const path = new Int32Array(22);
-    let nodes = 0, solvedDepth = -1, aborted = false;
+    let nodes = 0, solvedDepth = -1, aborted = false, effCap = capPerBound;
     const dfs = (cp, ud, sp, depth, bound, prevFace) => {
-      if (++nodes > capPerBound) { aborted = true; return -9; }
+      if (++nodes > effCap) { aborted = true; return -9; }
       const h = hOf(cp, ud, sp);
       if (h === 0) { solvedDepth = depth; return -2; }
       if (depth + h > bound) return depth + h;
@@ -770,8 +781,11 @@ class Engine {
     const cp0 = cpIndex(cube.cp), ud0 = getUdPerm(cube), sp0 = getSlicePerm(cube);
     let bound = hOf(cp0, ud0, sp0);
     while (bound <= maxBound) {
+      if (budget && budget.left <= 0) return null;
+      effCap = budget ? Math.min(capPerBound, budget.left) : capPerBound;
       nodes = 0; aborted = false;
       const r = dfs(cp0, ud0, sp0, 0, bound, -1);
+      if (budget) budget.left -= nodes;
       if (r === -2) return Array.from(path.slice(0, solvedDepth));
       if (aborted || r < 0) return null;
       bound = r;
@@ -785,7 +799,7 @@ class Engine {
 
   // Enumerate phase-1 solutions of length <= maxDepth (DFS in coordinate
   // space, h-pruned), returning up to `limit` move lists (deterministic order).
-  enumPhase1(cube, maxDepth, limit = 400) {
+  enumPhase1(cube, maxDepth, limit = 400, nodeCap = 4_000_000) {
     const { pdb, fsClass, fsSym, conjTwist, twistMove, flipMove, sliceMove } = this;
     const hOf = (t, f, s) => {
       const fs = f * 495 + s;
@@ -795,7 +809,7 @@ class Engine {
     const path = new Int32Array(20);
     let nodes = 0;
     const dfs = (t, f, s, depth, prevFace) => {
-      if (out.length >= limit || ++nodes > 4_000_000) return;
+      if (out.length >= limit || ++nodes > nodeCap) return;
       const h = hOf(t, f, s);
       if (h === 0) { out.push(Array.from(path.slice(0, depth))); return; }
       if (depth + h > maxDepth) return;
@@ -809,6 +823,7 @@ class Engine {
       }
     };
     dfs(K.getTwist(cube), K.getFlip(cube), K.getSlice(cube), 0, -1);
+    this.lastEnumNodes = nodes;
     return out;
   }
 
@@ -848,13 +863,81 @@ class Engine {
     return best;
   }
 
+  // v7: two-phase on ONE frame cube (frame coordinates), phase 1 enumerated
+  // in rounds of increasing d1 (the PDB is the exact phase-1 distance, so
+  // round d1 contains exactly the G1 entries at distance d1), phase 2 under
+  // a shared budget, `bestLen` the incumbent total to beat (exclusive).
+  // Returns frame-coordinate moves, or null.
+  solveFrame(base, bestLen, enumBudget, p2Budget, limit = 600) {
+    const { pdbCp, pdbUd } = this.p2;
+    const h2Of = (c) => Math.max(pdbCp[cpIndex(c.cp) * 24 + getSlicePerm(c)], pdbUd[getUdPerm(c) * 24 + getSlicePerm(c)]);
+    const fs0 = K.getFlip(base) * 495 + K.getSlice(base);
+    const h0 = this.pdb[this.fsClass[fs0] * 2187 + this.conjTwist[this.fsSym[fs0] * 2187 + K.getTwist(base)]];
+    let best = null, bestL = bestLen;
+    const seen = new Set();
+    for (let d1 = h0; d1 < bestL; d1++) {
+      if (enumBudget.left <= 0 || p2Budget.left <= 0) break;
+      const eps = this.enumPhase1(base, d1, limit, Math.min(1_500_000, enumBudget.left));
+      enumBudget.left -= this.lastEnumNodes || 0;
+      const cand = [];
+      for (const p1 of eps) {
+        if (p1.length !== d1) continue;
+        const mid = K.applyMoves(base, p1);
+        const key = cubeKey(mid);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        cand.push([p1.length + h2Of(mid), p1, mid]);
+      }
+      cand.sort((x, y) => x[0] - y[0]);
+      for (const [est, p1, mid] of cand) {
+        if (est >= bestL) continue;
+        const p2 = this.solvePhase2Bound(mid, bestL - p1.length - 1, 3_000_000, p2Budget);
+        if (!p2) continue;
+        const total = [...p1, ...p2];
+        if (total.length < bestL) { best = total; bestL = total.length; }
+        if (p2Budget.left <= 0) break;
+      }
+    }
+    return best;
+  }
+
+  // v7: 6-axis two-phase — 3 rotations x {cube, inverse} — one incumbent
+  // tightened across all frames, shared node budgets throughout. The PDB
+  // (FlipSlice_Sym x Twist) is the exact phase-1 distance table, so phase 1
+  // expands essentially only optimal-path nodes in every frame.
+  solveTwoPhase6(cube, enumBudget, p2Budget) {
+    let best = null;
+    for (let a = 0; a < 3; a++) {
+      const rotIdx = [0, 16, 32][a];
+      const rc = a === 0 ? cube : K.conjCube(cube, rotIdx);
+      const invMap = new Int32Array(18);
+      for (let m = 0; m < 18; m++) invMap[this.moveMaps[a][m]] = m;
+      for (const inv of [false, true]) {
+        if (enumBudget.left <= 0 || p2Budget.left <= 0) break;
+        const fc = inv ? K.invCube(rc) : rc;
+        const sol = this.solveFrame(fc, best ? best.length : 24, enumBudget, p2Budget);
+        if (!sol) continue;
+        let moves = inv ? invertSeq(sol) : sol;
+        moves = moves.map(m => invMap[m]);
+        if (!best || moves.length < best.length) best = moves;
+      }
+    }
+    return best;
+  }
+
   // Window polish: for each window [i, i+k) of the incumbent, solve the
   // relative cube inv(A).B exactly with bound < k; splice if shorter.
 
 }
 
 
-// ---- driver ----
+// ---- driver (v7) ----
+// Stage A: 6-axis two-phase (exact phase-1 PDB) — fast, strong incumbents.
+// Stage B: probe — cheap exact attempts to bound max(14, h0); occasionally
+// lands a near-optimal solution outright.
+// Stage C: exact IDA* single pass, gap-descending order, per-instance cap
+// 20M nodes under one shared 40M budget; bound capped below the incumbent.
+// All budgets are node counts — never the wall clock. Deterministic.
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
@@ -865,41 +948,41 @@ const T = buildTables();
 const engine = new Engine(T, buildPhase2());
 const solutions = {};
 
-// Stage 0 (probe): cheap exact attempts to a FIXED bound of 14 (1.5M nodes
-// per bound) — catches easy instances and measures each instance's tree
-// growth rate at a comparable depth.
-const probeCost = {};
+// Stage A (two-phase-6)
+for (const id of ids) {
+  const sol = engine.solveTwoPhase6(cubes[id], { left: 6_000_000 }, { left: 12_000_000 });
+  if (sol) solutions[id] = sol;
+}
+// Stage B (probe)
 {
   const probeGlobal = { left: 7_000_000 };
   for (const id of ids) {
-    if (probeGlobal.left <= 0) { probeCost[id] = 1_500_000; continue; }
+    if (probeGlobal.left <= 0) break;
+    if (!solutions[id]) continue;
     const b = { left: Math.min(1_500_000, probeGlobal.left) };
+    const before = b.left;
     engine.setRoot(cubes[id]);
     const h0 = engine.hAt(0);
     const r = engine.solveExact(cubes[id], 1_500_000, b, Math.max(14, h0));
-    probeGlobal.left -= (Math.min(1_500_000, probeGlobal.left) - b.left);
-    probeCost[id] = 1_500_000 - b.left;
-    if (r) solutions[id] = r.moves;
+    probeGlobal.left -= (before - b.left);
+    if (r && r.moves.length < solutions[id].length) solutions[id] = r.moves;
   }
 }
-// Stage 1 (exact): remaining instances ordered by probe cost ascending.
+// Stage C (exact, single pass)
 {
-  const global = { left: 38_000_000 };
-  const rest = ids.filter(id => !(id in solutions)).sort((a, b) => probeCost[a] - probeCost[b] || (a < b ? -1 : 1));
-  for (const id of rest) {
+  const global = { left: 40_000_000 };
+  const h0Of = {};
+  for (const id of ids) { engine.setRoot(cubes[id]); h0Of[id] = engine.hAt(0); }
+  const order = ids.filter(id => solutions[id] && solutions[id].length > h0Of[id])
+    .sort((a, b) => (solutions[b].length - h0Of[b]) - (solutions[a].length - h0Of[a]) || (a < b ? -1 : 1));
+  for (const id of order) {
     if (global.left <= 0) break;
-    const per = { left: Math.min(21_000_000, global.left) };
+    const per = { left: Math.min(20_000_000, global.left) };
     const before = per.left;
-    const r = engine.solveExact(cubes[id], 21_000_000, per, 17);
+    const r = engine.solveExact(cubes[id], 20_000_000, per, Math.min(19, solutions[id].length - 1));
     global.left -= (before - per.left);
-    if (r) solutions[id] = r.moves;
+    if (r && r.moves.length < solutions[id].length) solutions[id] = r.moves;
   }
-}
-// Stage 2 (two-phase fallback) for anything still unsolved.
-for (const id of ids) {
-  if (id in solutions) continue;
-  const tp = engine.solveTwoPhase(cubes[id]);
-  if (tp) solutions[id] = tp;
 }
 for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
